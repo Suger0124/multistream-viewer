@@ -275,7 +275,7 @@
         </form>
 
         <div class="drawer-subbar">
-          <span id="ytSearchStatusText" class="drawer-hint">配信中を検索（約101 units/回）</span>
+          <span id="ytSearchStatusText" class="drawer-hint">配信中を検索（検索1回＋詳細取得1 unit）</span>
         </div>
 
         <div id="ytSearchAuthBox" class="drawer-auth-box hidden">
@@ -376,13 +376,14 @@
               <option value="15">15秒（節約）</option>
             </select>
           </label>
-          <span id="ytQuotaText" class="int-quota">本日推定: 0 / 10,000 units</span>
+          <span id="ytQuotaText" class="int-quota">本日推定　検索 0 / 100 回　その他 0 / 10,000 units</span>
         </div>
         <p class="int-subnote">
-          長時間視聴で上限に達する場合は、15秒（節約）にしてください。
+          このアプリの概算です（既定枠・太平洋時間の午前0時にリセット）。コメントOFFでその枠のチャット取得を停止します。通常はリアルタイムを推奨します。
         </p>
       </section>
 
+      <div id="credentialWarning" role="alert" class="int-feedback error hidden"></div>
       <div id="intFeedback" class="int-feedback hidden"></div>
 
       <footer class="int-footer">

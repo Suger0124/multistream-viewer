@@ -2,7 +2,7 @@
 ; Per-user install (no admin/UAC required), Japanese & English UI, clean upgrade & uninstall.
 
 #define MyAppName "MultiStream Viewer"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Suger0124"
 #define MyAppURL "https://github.com/Suger0124/multistream-viewer"
 #define MyAppExeName "MultiStreamViewer.exe"

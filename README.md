@@ -6,6 +6,14 @@ YouTube Live・Twitch の複数配信を 1 つの軽量ウィンドウで同時�
 
 ---
 
+## v1.0.1 の変更点
+
+- 通常の上書き更新では、同じ Windows ユーザー・保存先の YouTube キーと Twitch 連携を引き継ぎます。全ウィンドウを閉じてアプリの終了を待ってから更新してください。
+- YouTube のコメントをオフにすると、その枠のチャット取得を停止します。同一配信を別窓で表示している場合は、コメントが必要な窓の受信を維持します。再度オンにすると自動で受信を再開します。
+- 終了済み配信のチャット取得を停止し、チャット待機中は再確認間隔を最長5分まで延ばします。動画情報は短時間再利用し、検索結果や URL からの追加直後に重複取得しません。
+- 「API連携」に、このアプリでの当日の検索回数とその他の推定使用量を別々に表示します。[既定の割当](https://developers.google.com/youtube/data/determine_quota_cost) は検索100回、その他10,000 units です。太平洋時間の午前0時にリセットします。旧版の合算値は分離できないため、更新後の計測から表示します。Google 側の利用枠は更新でリセットされません。
+- API キーやトークンを暗号化できない場合は、ファイルを更新せずに警告します。Twitch の認証更新が一時的に失敗しても連携情報を削除しません。サービス側で無効化された場合は再認証が必要です。
+
 ## 特徴
 
 - **YouTube Live / Twitch の軽量複数窓視聴**
@@ -14,7 +22,7 @@ YouTube Live・Twitch の複数配信を 1 つの軽量ウィンドウで同時�
   - 各配信の上部操作バーは**ホバー表示 / 常時表示**を切り替えられ、表示時は映像に被らないよう自動調整されます。YouTube 配信には公式 IFrame Player API を使った専用ミュート＆音量スライダーを備えています。
 - **公式 API のみによる軽量リアルタイムコメント表示**
   - **Twitch**: 公式 OAuth Device Code Flow（Public Client）＋認証付き TLS IRC（`chat:read`）でコメント取得、公式 Helix API（`/streams`・`/search/channels`・`/search/categories`）でライブ一覧・検索・同接数を取得。
-  - **YouTube**: BYOK（ご自身の Google Cloud 無料枠の **YouTube Data API v3 キー**）による公式 `videos.list` ＋ **gRPC ストリーミング（`liveChatMessages.streamList`）** で低遅延にコメント取得（環境により自動で従来の `liveChatMessages.list` にフォールバック・長時間視聴向け 15 秒節約モード対応）。さらに公式 `search.list`＋`videos.list` による配信中検索、および押した時だけ 2 units で配信枠を探す省クォータな **YouTube チャンネルブックマーク**（`channels.list`＋`playlistItems.list`＋`videos.list`）も備えています。
+  - **YouTube**: BYOK（ご自身の Google Cloud 無料枠の **YouTube Data API v3 キー**）による公式 `videos.list` ＋ **gRPC ストリーミング（`liveChatMessages.streamList`）** で低遅延にコメント取得（環境により自動で従来の `liveChatMessages.list` にフォールバック・REST モードでは 10 秒・15 秒間隔を選択可能）。さらに公式 `search.list`＋`videos.list` による配信中検索、および押した時だけ 2 units で配信枠を探す省クォータな **YouTube チャンネルブックマーク**（`channels.list`＋`playlistItems.list`＋`videos.list`）も備えています。
   - `OffscreenCanvas` スプライトキャッシュ描画、**複数窓用** / **全画面・単体用** の個別字幕プロファイル、左右端フェードマスクに対応。
   - 映像視聴だけならログイン・API キー設定なしですぐ利用できます。
 - **クリーンな起動・終了と安全なローカル保存**
@@ -27,7 +35,7 @@ YouTube Live・Twitch の複数配信を 1 つの軽量ウィンドウで同時�
 ## 使い方（Windows）
 
 ### 1. ダウンロード ＆ インストール
-1. **[Windows 版インストーラー（MultiStreamViewer-Setup-v1.0.0.exe）をダウンロード](../../releases/latest/download/MultiStreamViewer-Setup-v1.0.0.exe)** して実行します（[Releases ページ](../../releases/latest) からもダウンロード可能。管理者権限不要・スタートメニューとデスクトップにショートカットが作成されます）。
+1. **[Windows 版インストーラー（MultiStreamViewer-Setup-v1.0.1.exe）をダウンロード](../../releases/latest/download/MultiStreamViewer-Setup-v1.0.1.exe)** して実行します（[Releases ページ](../../releases/latest) からもダウンロード可能。管理者権限不要・スタートメニューとデスクトップにショートカットが作成されます）。
    > インストーラー初回起動時のみ Windows Defender SmartScreen の警告が表示される場合があります（個人ビルドで未署名のため）。「詳細情報」→「実行」で進めてください。**インストール完了後は、2 回目以降の起動で警告は出なくなります。**
 
 ### 2. 配信を追加して視聴する
@@ -44,7 +52,7 @@ YouTube Live・Twitch の複数配信を 1 つの軽量ウィンドウで同時�
   1. [Google Cloud Console](https://console.cloud.google.com/) に Google アカウントでログインし、新しいプロジェクトを作成します。
   2. [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com) を有効化し、[認証情報](https://console.cloud.google.com/apis/credentials) の **「＋認証情報を作成」→「API キー」** で、アプリケーションの制限を **「なし」**、API の制限を **「キーを制限」→「YouTube Data API v3」** に設定して API キー（`AIza...`）を作成します。
   3. アプリ内の **「API連携」**（画面内にも同じ手順とリンクがあります）へ貼り付けて **「保存」** を押せば完了です。
-  4. 長時間視聴で取得上限に達する場合は、取得方式を **15 秒（節約）** に変更してください。
+  4. 通常は **リアルタイム** を推奨します。REST 受信時は10秒より15秒のほうが呼び出し回数を抑えられます。不要な枠ではコメントをオフにしてください。アプリの推定値は、チャットの受信開始・再接続や REST 取得を各5 units と仮定し、キーを切り替えた場合もこの保存先での回数を合算します。実際の使用量は [Google Cloud](https://console.cloud.google.com/apis/dashboard) で確認してください。
 
 ---
 
@@ -60,12 +68,14 @@ YouTube Live・Twitch の複数配信を 1 つの軽量ウィンドウで同時�
 
 ## ソースから実行・ビルドする（開発者向け）
 
-Python 3.11 以上があれば、ソースから直接起動できます（`pip install -r requirements.txt` を入れると YouTube gRPC リアルタイム受信が有効になります。未インストールでも自動で REST モードにフォールバックして動作します）。
+Python 3.11 以上で、以下の依存関係をインストールしてから起動します。Windows では太平洋時間の判定に `tzdata` を使います。gRPC が利用できない場合は自動で REST モードに切り替わります。
 
 ```powershell
 pip install -r requirements.txt
 python src/main.py
 ```
+
+Windows 上で保存・更新・使用量の回帰テストを実行するには `python -m unittest discover -s tests` を使います。テストは一時フォルダとダミーの認証情報を使用します。
 
 アプリ本体およびインストーラーを自分でビルドする場合は、同梱の `build_exe.bat` を実行してください（`dist\MultiStreamViewer\` が生成され、Inno Setup 6 が入っていれば `dist\MultiStreamViewer-Setup-*.exe` も自動生成されます）。
 

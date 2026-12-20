@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 MultiStream Viewer - Local Server (Official APIs Only)
-Pure Python 3 standard library (zero runtime dependencies).
+Python 3 local relay with optional gRPC streaming.
 - ZERO HTML scraping, ZERO unofficial endpoints (official APIs and official embeds only)
 - Local URL parsing only (YouTube video URLs & Twitch channel URLs/names)
 - Twitch live chat: Official OAuth Device Code Flow (Public Client) + Authenticated TLS IRC (chat:read)
@@ -16,6 +16,7 @@ import email.utils
 import errno
 import gzip
 import hashlib
+import http.client
 import http.server
 import json
 import mimetypes
@@ -27,7 +28,9 @@ import socket
 import ssl
 import struct
 import sys
+import tempfile
 import threading
+from zoneinfo import ZoneInfo
 import time
 import urllib.error
 import urllib.parse
@@ -35,7 +38,7 @@ import urllib.request
 from collections import deque
 
 APP_ID = "MultiStreamViewer"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 HOST_V4 = "127.0.0.1"
 HOST_V6 = "::1"
@@ -148,7 +151,7 @@ def _dpapi_protect(plain_text: str) -> str:
     if not plain_text:
         return ""
     if sys.platform != "win32":
-        return "plain:" + base64.b64encode(plain_text.encode("utf-8")).decode("ascii")
+        raise CredentialError("Windows DPAPI で暗号化できません。保存を中止しました。")
     try:
         import ctypes
         from ctypes import wintypes
@@ -182,8 +185,8 @@ def _dpapi_protect(plain_text: str) -> str:
         finally:
             kernel32.LocalFree(out_blob.pbData)
         return "dpapi:" + base64.b64encode(enc).decode("ascii")
-    except Exception:
-        return "plain:" + base64.b64encode(plain_text.encode("utf-8")).decode("ascii")
+    except Exception as exc:
+        raise CredentialError("Windows DPAPI で暗号化できません。保存を中止しました。") from exc
 
 
 def _dpapi_unprotect(stored: str) -> str:
@@ -191,7 +194,7 @@ def _dpapi_unprotect(stored: str) -> str:
         return ""
     if stored.startswith("plain:"):
         try:
-            return base64.b64decode(stored[6:]).decode("utf-8", errors="replace")
+            return base64.b64decode(stored[6:], validate=True).decode("utf-8")
         except Exception:
             return ""
     if stored.startswith("dpapi:") and sys.platform == "win32":
@@ -241,10 +244,32 @@ def _mask_secret(val: str) -> str:
     return f"{val[:4]}...{val[-4:]}"
 
 
+PACIFIC = ZoneInfo("America/Los_Angeles")
+
+
 def _today_key() -> str:
-    # YouTube Data API v3 daily quota resets at midnight Pacific Time (approx UTC-8)
-    now_pt = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-8)))
-    return now_pt.strftime("%Y-%m-%d")
+    return datetime.datetime.now(PACIFIC).date().isoformat()
+
+
+def _atomic_json(path: str, payload: dict):
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False)
+    try:
+        with tmp:
+            json.dump(payload, tmp, ensure_ascii=False, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except FileNotFoundError:
+            pass
+
+
+class CredentialError(RuntimeError):
+    pass
 
 
 def _normalize_yt_poll_sec(val) -> int:
@@ -264,93 +289,113 @@ def _normalize_yt_poll_sec(val) -> int:
 class CredentialStore:
     """Stores BYOK YouTube API key & Twitch OAuth Device Code tokens encrypted locally."""
 
-    def __init__(self, data_dir: str | None = None):
-        self.lock = threading.Lock()
-        self.data_dir = data_dir or os.path.join(
-            os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), APP_ID
-        )
-        self.file_path = os.path.join(self.data_dir, "credentials.json")
-        self.state = {
-            "youtube_api_key": "",
-            "youtube_poll_min_sec": 0,
-            "youtube_quota_day": _today_key(),
-            "youtube_quota_used": 0,
-            "twitch_client_id": TWITCH_DEFAULT_CLIENT_ID,
-            "twitch_access_token": "",
-            "twitch_refresh_token": "",
-            "twitch_expires_at": 0.0,
-            "twitch_user_login": "",
-            "twitch_display_name": "",
-        }
-        self._load()
+    SECRETS = ("youtube_api_key", "twitch_access_token", "twitch_refresh_token")
 
-    def set_data_dir(self, data_dir: str):
-        with self.lock:
-            self.data_dir = data_dir
-            self.file_path = os.path.join(self.data_dir, "credentials.json")
+    def __init__(self, data_dir: str):
+        self.lock = threading.Lock()
+        self.file_path = os.path.join(data_dir, "credentials.json")
+        self.usage_path = os.path.join(data_dir, "youtube-usage.json")
+        self.state = {
+            "youtube_api_key": "", "youtube_poll_min_sec": 0,
+            "twitch_client_id": TWITCH_DEFAULT_CLIENT_ID,
+            "twitch_access_token": "", "twitch_refresh_token": "",
+            "twitch_expires_at": 0.0, "twitch_user_login": "", "twitch_display_name": "",
+        }
+        self.read_error = False
+        self.unreadable = {}
+        self.pending = False
+        self.refresh_retry_at = 0.0
+        self.usage = {}
         self._load()
 
     def _load(self):
-        with self.lock:
-            if not os.path.isfile(self.file_path):
-                return
-            try:
-                with open(self.file_path, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                self.state["youtube_api_key"] = _dpapi_unprotect(raw.get("youtube_api_key_enc", ""))
-                self.state["youtube_poll_min_sec"] = _normalize_yt_poll_sec(raw.get("youtube_poll_min_sec", 0))
-                q_day = str(raw.get("youtube_quota_day") or "")
-                if q_day == _today_key():
-                    self.state["youtube_quota_day"] = q_day
-                    self.state["youtube_quota_used"] = max(0, int(raw.get("youtube_quota_used", 0)))
-                else:
-                    self.state["youtube_quota_day"] = _today_key()
-                    self.state["youtube_quota_used"] = 0
-                self.state["twitch_client_id"] = str(raw.get("twitch_client_id") or "").strip() or TWITCH_DEFAULT_CLIENT_ID
-                self.state["twitch_access_token"] = _dpapi_unprotect(raw.get("twitch_access_token_enc", ""))
-                self.state["twitch_refresh_token"] = _dpapi_unprotect(raw.get("twitch_refresh_token_enc", ""))
-                self.state["twitch_expires_at"] = float(raw.get("twitch_expires_at") or 0.0)
-                self.state["twitch_user_login"] = str(raw.get("twitch_user_login") or "").strip()
-                self.state["twitch_display_name"] = str(raw.get("twitch_display_name") or "").strip()
-            except Exception:
-                pass
-
-    def _save_locked(self):
         try:
-            os.makedirs(self.data_dir, exist_ok=True)
-            payload = {
-                "youtube_api_key_enc": _dpapi_protect(self.state["youtube_api_key"]),
-                "youtube_poll_min_sec": self.state["youtube_poll_min_sec"],
-                "youtube_quota_day": self.state["youtube_quota_day"],
-                "youtube_quota_used": self.state["youtube_quota_used"],
-                "twitch_client_id": self.state["twitch_client_id"],
-                "twitch_access_token_enc": _dpapi_protect(self.state["twitch_access_token"]),
-                "twitch_refresh_token_enc": _dpapi_protect(self.state["twitch_refresh_token"]),
-                "twitch_expires_at": self.state["twitch_expires_at"],
-                "twitch_user_login": self.state["twitch_user_login"],
-                "twitch_display_name": self.state["twitch_display_name"],
-            }
-            tmp = self.file_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.file_path)
-        except OSError:
+            with open(self.file_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            loaded = dict(self.state)
+            for name in self.SECRETS:
+                stored = raw.get(name + "_enc", "")
+                loaded[name] = _dpapi_unprotect(stored)
+                if stored and not loaded[name]:
+                    self.unreadable[name] = stored
+            loaded["youtube_poll_min_sec"] = _normalize_yt_poll_sec(raw.get("youtube_poll_min_sec", 0))
+            loaded["twitch_expires_at"] = float(raw.get("twitch_expires_at") or 0)
+            for name in ("twitch_user_login", "twitch_display_name", "twitch_client_id"):
+                loaded[name] = str(raw.get(name) or loaded[name]).strip()
+            self.state = loaded
+            # Migrate v1.0.0 only if every stored secret can be read.
+            self.pending = not self.unreadable and any(
+                str(raw.get(k + "_enc", "")).startswith("plain:") for k in self.SECRETS
+            )
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.read_error = True
+        self.retry_pending()
+        try:
+            with open(self.usage_path, encoding="utf-8") as f:
+                usage = json.load(f)
+            if usage.get("day") == _today_key():
+                self.usage = {"day": usage["day"], "units": max(0, int(usage["units"])),
+                              "search": max(0, int(usage["search"]))}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
+    def _commit_locked(self, updated):
+        if self.read_error:
+            raise CredentialError("認証情報を読み込めないため、元のファイルを保護しています。保存先と Windows ユーザーを確認してください。")
+        payload = dict(updated)
+        for name in self.SECRETS:
+            value = payload.pop(name)
+            if name in self.unreadable:
+                if value or not str(self.unreadable[name]).startswith("dpapi:"):
+                    raise CredentialError("復号できない認証情報があるため、上書きを中止しました。")
+                payload[name + "_enc"] = self.unreadable[name]
+            else:
+                payload[name + "_enc"] = _dpapi_protect(value)
+        try:
+            _atomic_json(self.file_path, payload)
+        except OSError as exc:
+            raise CredentialError("認証情報を保存できません。空き容量と書き込み権限を確認してください。") from exc
+        self.state = updated
+        self.pending = False
+
+    def retry_pending(self):
+        with self.lock:
+            if self.pending and not self.read_error:
+                try:
+                    self._commit_locked(self.state)
+                except CredentialError:
+                    pass
+
+    def _reset_day_locked(self):
+        today = _today_key()
+        if self.usage.get("day") != today:
+            self.usage = {"day": today, "units": 0, "search": 0}
+
+    def get_usage(self) -> dict:
+        with self.lock:
+            self._reset_day_locked()
+            return dict(self.usage)
 
     def get_public_status(self) -> dict:
         with self.lock:
-            today = _today_key()
-            if self.state["youtube_quota_day"] != today:
-                self.state["youtube_quota_day"] = today
-                self.state["youtube_quota_used"] = 0
+            self._reset_day_locked()
+            warning = ""
+            if self.read_error or self.unreadable:
+                warning = "保存済みの認証情報を一部または全部読み込めません。上書きを防止しています。保存先と Windows ユーザーを確認してください。"
+            elif self.pending:
+                warning = "認証情報の暗号化保存を再試行中です。終了前に保存先の空き容量と権限を確認してください。"
+            if self.refresh_retry_at:
+                warning += " Twitch の認証を更新できませんでした。連携情報は保持しています。再試行しても利用できない場合は再ログインしてください。"
             yt_key = self.state["youtube_api_key"]
             tw_tok = self.state["twitch_access_token"]
             return {
                 "youtubeConfigured": bool(yt_key),
                 "youtubeKeyMasked": _mask_secret(yt_key),
                 "youtubePollMinSec": self.state["youtube_poll_min_sec"],
-                "youtubeQuotaUsed": self.state["youtube_quota_used"],
-                "youtubeQuotaLimit": 10000,
+                "usage": dict(self.usage),
+                "credentialWarning": warning,
                 "twitchClientId": self.state["twitch_client_id"],
                 "twitchLoggedIn": bool(tw_tok and self.state["twitch_user_login"]),
                 "twitchUserLogin": self.state["twitch_user_login"],
@@ -359,49 +404,55 @@ class CredentialStore:
 
     def set_youtube_config(self, api_key: str | None, poll_min_sec: int | None):
         with self.lock:
+            updated = dict(self.state)
             if api_key is not None:
-                self.state["youtube_api_key"] = api_key.strip()
+                if "youtube_api_key" in self.unreadable:
+                    raise CredentialError("保存済みのキーを復号できないため、変更を中止しました。")
+                updated["youtube_api_key"] = api_key.strip()
             if poll_min_sec is not None:
-                self.state["youtube_poll_min_sec"] = _normalize_yt_poll_sec(poll_min_sec)
-            self._save_locked()
+                updated["youtube_poll_min_sec"] = _normalize_yt_poll_sec(poll_min_sec)
+            if updated == self.state and not self.read_error and not self.pending:
+                return False
+            self._commit_locked(updated)
+            return True
 
     def get_youtube_config(self) -> tuple[str, int]:
         with self.lock:
             return self.state["youtube_api_key"], self.state["youtube_poll_min_sec"]
 
-    def add_youtube_quota(self, units: int):
+    def add_youtube_quota(self, units: int, *, searches: int = 0):
         with self.lock:
-            today = _today_key()
-            if self.state["youtube_quota_day"] != today:
-                self.state["youtube_quota_day"] = today
-                self.state["youtube_quota_used"] = 0
-            self.state["youtube_quota_used"] += int(units)
-            # Persist periodically (every 25 units) to minimize disk writes
-            if self.state["youtube_quota_used"] % 25 < units:
-                self._save_locked()
+            self._reset_day_locked()
+            self.usage["units"] += units
+            self.usage["search"] += searches
+            try:
+                _atomic_json(self.usage_path, self.usage)
+            except OSError:
+                pass  # An estimate must never interrupt playback or change credentials.
 
-    def set_twitch_client_id(self, client_id: str):
+    def set_twitch_tokens(self, client_id, access_token, refresh_token, expires_in,
+                          user_login, display_name, *, replacing=None):
         with self.lock:
-            self.state["twitch_client_id"] = client_id.strip() or TWITCH_DEFAULT_CLIENT_ID
-            self._save_locked()
-
-    def set_twitch_tokens(
-        self,
-        client_id: str,
-        access_token: str,
-        refresh_token: str,
-        expires_in: float,
-        user_login: str,
-        display_name: str,
-    ):
-        with self.lock:
-            self.state["twitch_client_id"] = client_id.strip()
-            self.state["twitch_access_token"] = access_token.strip()
-            self.state["twitch_refresh_token"] = refresh_token.strip()
-            self.state["twitch_expires_at"] = time.time() + max(60.0, float(expires_in or 3600))
-            self.state["twitch_user_login"] = user_login.strip().lower()
-            self.state["twitch_display_name"] = display_name.strip()
-            self._save_locked()
+            if any(k.startswith("twitch_") for k in self.unreadable):
+                raise CredentialError("保存済みの Twitch 認証情報を復号できないため、変更を中止しました。")
+            if replacing is not None and self.state["twitch_access_token"] != replacing:
+                return False  # Logout or account change while a refresh was in flight.
+            updated = dict(self.state, twitch_client_id=client_id.strip(),
+                           twitch_access_token=access_token.strip(),
+                           twitch_refresh_token=refresh_token.strip(),
+                           twitch_expires_at=time.time() + max(60.0, float(expires_in or 3600)),
+                           twitch_user_login=user_login.strip().lower(),
+                           twitch_display_name=display_name.strip())
+            try:
+                self._commit_locked(updated)
+            except CredentialError:
+                if replacing is None:
+                    raise
+                # A rotated refresh token may already have invalidated the previous one.
+                self.state = updated
+                self.pending = True
+            self.refresh_retry_at = 0.0
+            return True
 
     def get_twitch_auth(self) -> dict:
         with self.lock:
@@ -409,6 +460,7 @@ class CredentialStore:
                 "client_id": self.state["twitch_client_id"],
                 "access_token": self.state["twitch_access_token"],
                 "refresh_token": self.state["twitch_refresh_token"],
+                "refresh_retry_at": self.refresh_retry_at,
                 "expires_at": self.state["twitch_expires_at"],
                 "user_login": self.state["twitch_user_login"],
                 "display_name": self.state["twitch_display_name"],
@@ -416,19 +468,21 @@ class CredentialStore:
 
     def clear_twitch_tokens(self):
         with self.lock:
-            self.state["twitch_access_token"] = ""
-            self.state["twitch_refresh_token"] = ""
-            self.state["twitch_expires_at"] = 0.0
-            self.state["twitch_user_login"] = ""
-            self.state["twitch_display_name"] = ""
-            self._save_locked()
+            if any(k.startswith("twitch_") for k in self.unreadable):
+                raise CredentialError("保存済みの Twitch 認証情報を復号できないため、変更を中止しました。")
+            old = self.state
+            self._commit_locked(dict(old, twitch_access_token="", twitch_refresh_token="",
+                                     twitch_expires_at=0.0, twitch_user_login="", twitch_display_name=""))
+            self.refresh_retry_at = 0.0
+            return old["twitch_client_id"], old["twitch_access_token"]
 
 
-CREDS = CredentialStore()
+CREDS: CredentialStore
 
 
 def set_data_dir(data_dir: str):
-    CREDS.set_data_dir(data_dir)
+    global CREDS
+    CREDS = CredentialStore(data_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -724,66 +778,61 @@ def twitch_fetch_me(client_id: str, access_token: str) -> tuple[str, str]:
     return str(u.get("login") or "").lower(), str(u.get("display_name") or u.get("login") or "")
 
 
-def twitch_refresh_token_if_needed(force: bool = False) -> tuple[str, str]:
-    """Return valid (user_login, access_token), refreshing via OAuth refresh_token if expired."""
-    auth = CREDS.get_twitch_auth()
-    client_id = auth["client_id"]
-    token = auth["access_token"]
-    refresh_tok = auth["refresh_token"]
-    login = auth["user_login"]
-    if not client_id or not token or not login:
-        return "", ""
+_TWITCH_REFRESH_LOCK = threading.Lock()
 
-    if not force and time.time() < (auth["expires_at"] - 120.0):
-        return login, token
 
-    if not refresh_tok:
-        if force:
-            CREDS.clear_twitch_tokens()
+def twitch_refresh_token_if_needed(force: bool = False, rejected_token: str = "") -> tuple[str, str]:
+    # Only one consumer may exchange the current refresh token at a time.
+    with _TWITCH_REFRESH_LOCK:
+        auth = CREDS.get_twitch_auth()
+        token, login = auth["access_token"], auth["user_login"]
+        if not token or not login:
             return "", ""
-        return login, token
+        if rejected_token and rejected_token != token:
+            return login, token
+        if not force and time.time() < auth["expires_at"] - 120:
+            return login, token
 
-    status, data = _http_request_json(
-        TWITCH_OAUTH_TOKEN_URL,
-        method="POST",
-        form_data={
-            "client_id": client_id,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_tok,
-        },
-        timeout=10.0,
-    )
-    if status == 200 and data.get("access_token"):
-        new_access = data["access_token"]
-        new_refresh = data.get("refresh_token") or refresh_tok
-        expires_in = float(data.get("expires_in") or 14400)
-        try:
-            new_login, new_display = twitch_fetch_me(client_id, new_access)
-        except Exception:
-            new_login, new_display = login, auth["display_name"]
-        CREDS.set_twitch_tokens(client_id, new_access, new_refresh, expires_in, new_login, new_display)
-        return new_login, new_access
+        if time.monotonic() < auth["refresh_retry_at"]:
+            return ("", "") if force else (login, token)
+        if auth["refresh_token"]:
+            try:
+                status, data = _http_request_json(
+                    TWITCH_OAUTH_TOKEN_URL, method="POST", timeout=10.0,
+                    form_data={"client_id": auth["client_id"], "grant_type": "refresh_token",
+                               "refresh_token": auth["refresh_token"]},
+                )
+            except (OSError, ValueError, http.client.HTTPException):
+                status, data = 0, {}
+            if status == 200 and data.get("access_token"):
+                new_token = data["access_token"]
+                if CREDS.set_twitch_tokens(
+                    auth["client_id"], new_token, data.get("refresh_token") or auth["refresh_token"],
+                    data.get("expires_in") or 14400, login, auth["display_name"], replacing=token,
+                ):
+                    return login, new_token
+                return "", ""
+        # Never delete stored tokens on an API/transport error.
+        with CREDS.lock:
+            if CREDS.state["twitch_access_token"] != token:
+                return "", ""
+            CREDS.refresh_retry_at = time.monotonic() + 30
+        return ("", "") if force else (login, token)
 
-    if status in (400, 401):
-        CREDS.clear_twitch_tokens()
-        return "", ""
-    return login, token
 
-
-def twitch_revoke_current_token():
-    auth = CREDS.get_twitch_auth()
-    if auth["client_id"] and auth["access_token"]:
-        try:
-            _http_request_json(
-                TWITCH_OAUTH_REVOKE_URL,
-                method="POST",
-                form_data={"client_id": auth["client_id"], "token": auth["access_token"]},
-                timeout=6.0,
-            )
-        except Exception:
-            pass
-    CREDS.clear_twitch_tokens()
+def twitch_revoke_current_token() -> bool:
+    client_id, token = CREDS.clear_twitch_tokens()
     twitch_clear_helix_cache()
+    if not token:
+        return True
+    try:
+        status, _ = _http_request_json(
+            TWITCH_OAUTH_REVOKE_URL, method="POST", timeout=6.0,
+            form_data={"client_id": client_id, "token": token},
+        )
+        return status == 200
+    except Exception:
+        return False
 
 
 class TwitchDeviceAuthManager:
@@ -814,7 +863,10 @@ class TwitchDeviceAuthManager:
         if not cid or not re.match(r"^[a-zA-Z0-9]{15,64}$", cid):
             raise ValueError("有効な Twitch Client-ID を入力してください")
 
-        CREDS.set_twitch_client_id(cid)
+        with self.lock:
+            self._cancel.set()
+            cancel_ev = threading.Event()
+            self._cancel = cancel_ev
         status, data = _http_request_json(
             TWITCH_OAUTH_DEVICE_URL,
             method="POST",
@@ -832,11 +884,9 @@ class TwitchDeviceAuthManager:
         expires_in = max(60, int(data.get("expires_in") or 1800))
         expires_at = time.time() + expires_in
 
-        self._cancel.set()
-        cancel_ev = threading.Event()
-        self._cancel = cancel_ev
-
         with self.lock:
+            if cancel_ev.is_set():
+                return dict(self.state)
             self.state = {
                 "status": "pending",
                 "userCode": user_code,
@@ -849,6 +899,8 @@ class TwitchDeviceAuthManager:
             while not cancel_ev.is_set() and not LIFECYCLE.shutdown_event.is_set():
                 if time.time() >= expires_at:
                     with self.lock:
+                        if cancel_ev.is_set():
+                            return
                         self.state["status"] = "error"
                         self.state["error"] = "認証コードの有効期限が切れました"
                     return
@@ -870,9 +922,11 @@ class TwitchDeviceAuthManager:
                         ref = str(resp.get("refresh_token") or "")
                         exp = float(resp.get("expires_in") or 14400)
                         login, display = twitch_fetch_me(cid, acc)
-                        CREDS.set_twitch_tokens(cid, acc, ref, exp, login, display)
-                        twitch_clear_helix_cache()
                         with self.lock:
+                            if cancel_ev.is_set():
+                                return
+                            CREDS.set_twitch_tokens(cid, acc, ref, exp, login, display)
+                            twitch_clear_helix_cache()
                             self.state["status"] = "authorized"
                             self.state["error"] = ""
                         HUB.restart_platform("twitch")
@@ -884,13 +938,17 @@ class TwitchDeviceAuthManager:
                         cancel_ev.wait(3)
                         continue
                     with self.lock:
+                        if cancel_ev.is_set():
+                            return
                         self.state["status"] = "error"
                         self.state["error"] = resp.get("message") or f"認証エラー (HTTP {code})"
                     return
                 except Exception as e:
                     with self.lock:
+                        if cancel_ev.is_set():
+                            return
                         self.state["status"] = "error"
-                        self.state["error"] = f"通信エラー: {e}"
+                        self.state["error"] = str(e) if isinstance(e, CredentialError) else "Twitch 認証中に通信エラーが発生しました"
                     return
 
         t = threading.Thread(target=_poll, name="twitch-device-auth", daemon=True)
@@ -899,8 +957,8 @@ class TwitchDeviceAuthManager:
         return self.get_state()
 
     def cancel(self):
-        self._cancel.set()
         with self.lock:
+            self._cancel.set()
             self.state["status"] = "idle"
             self.state["error"] = ""
 
@@ -968,7 +1026,7 @@ def _twitch_helix_get(endpoint: str, params: list[tuple[str, str]] | None = None
         if status == 200:
             return data
         if status == 401 and attempt == 0:
-            _, new_tok = twitch_refresh_token_if_needed(force=True)
+            _, new_tok = twitch_refresh_token_if_needed(force=True, rejected_token=access_token)
             if not new_tok:
                 raise TwitchAuthRequiredError("Twitch の再ログインが必要です")
             access_token = new_tok
@@ -1201,6 +1259,16 @@ def twitch_helix_search(query: str, live_only: bool = True, language: str = "ja"
 # Official YouTube Data API v3 helpers (BYOK, zero scraping)
 # ---------------------------------------------------------------------------
 
+class YouTubeDailyLimit(RuntimeError):
+    pass
+
+
+def _check_daily_limit(data):
+    errors = (data.get("error") or {}).get("errors") or []
+    if any(item.get("reason") in ("quotaExceeded", "dailyLimitExceeded") for item in errors):
+        raise YouTubeDailyLimit("YouTube API の日次上限に達しました")
+
+
 class YouTubeAuthRequiredError(RuntimeError):
     pass
 
@@ -1214,6 +1282,8 @@ _YT_SEARCH_CACHE_LOCK = threading.Lock()
 def yt_clear_search_cache():
     with _YT_SEARCH_CACHE_LOCK:
         _YT_SEARCH_CACHE.clear()
+    with _YT_VIDEO_META_LOCK:
+        _YT_VIDEO_META_CACHE.clear()
 
 
 def _require_youtube_api_key() -> str:
@@ -1271,6 +1341,7 @@ def _yt_format_video_item(item: dict) -> dict:
         "startedAt": actual_start,
         "playableInEmbed": st.get("embeddable", True) is not False,
         "activeLiveChatId": str(lsd.get("activeLiveChatId") or ""),
+        "ended": bool(actual_end),
         "url": f"https://www.youtube.com/watch?v={vid}",
     }
 
@@ -1313,12 +1384,13 @@ def yt_api_get_videos_batch(video_ids: list[str], api_key: str) -> list[dict]:
                     "channelId": fmt["channelId"],
                     "playableInEmbed": fmt["playableInEmbed"],
                     "activeLiveChatId": fmt["activeLiveChatId"],
+                    "ended": fmt["ended"],
                 })
     return [by_id[v] for v in cleaned if v in by_id]
 
 
 def yt_api_search_live(query: str, max_results: int = 15, force: bool = False) -> list[dict]:
-    """Search live YouTube streams via official search.list (100 units) + videos.list (1 unit)."""
+    """Search live YouTube streams via official search.list (1 search) + videos.list (1 unit)."""
     api_key = _require_youtube_api_key()
     q = str(query or "").strip()
     if not q:
@@ -1341,8 +1413,12 @@ def yt_api_search_live(query: str, max_results: int = 15, force: bool = False) -
         "key": api_key,
     })
     status, data = _http_request_json(f"{YOUTUBE_API_BASE}/search?{qs}", timeout=12.0)
-    CREDS.add_youtube_quota(100)
+    CREDS.add_youtube_quota(0, searches=1)
     if status != 200:
+        try:
+            _check_daily_limit(data)
+        except YouTubeDailyLimit:
+            raise RuntimeError("YouTube の本日の検索上限に達しました。動画 URL から追加できます。")
         raise RuntimeError(_yt_format_api_error(status, data))
 
     video_ids: list[str] = []
@@ -1539,6 +1615,7 @@ def yt_api_get_video_info(video_id: str, api_key: str, force: bool = False) -> d
     CREDS.add_youtube_quota(1)
 
     if status != 200:
+        _check_daily_limit(data)
         err = ((data.get("error") or {}).get("message")) or f"HTTP {status}"
         raise RuntimeError(f"YouTube API エラー: {err}")
 
@@ -1557,6 +1634,7 @@ def yt_api_get_video_info(video_id: str, api_key: str, force: bool = False) -> d
         "channelId": sn.get("channelId") or "",
         "playableInEmbed": st.get("embeddable", True) is not False,
         "activeLiveChatId": lsd.get("activeLiveChatId") or "",
+        "ended": bool(lsd.get("actualEndTime")),
     }
     with _YT_VIDEO_META_LOCK:
         if len(_YT_VIDEO_META_CACHE) > 200:
@@ -1897,7 +1975,7 @@ class ChatChannelWorker:
 
                 if auth_failed:
                     # Try one OAuth token refresh before asking user to log in again
-                    new_login, new_tok = twitch_refresh_token_if_needed(force=True)
+                    new_login, new_tok = twitch_refresh_token_if_needed(force=True, rejected_token=access_token)
                     if not new_login or not new_tok:
                         self.set_status("auth_required", "Twitch 認証が切れました（API連携から再ログイン）")
                         self.wake_event.wait(30.0)
@@ -1958,12 +2036,16 @@ class ChatChannelWorker:
         seen_set: set[str] = set()
         backoff = 4.0
         grpc_fallback_active = False
+        idle_delay = 30
+        force_metadata = False
 
         while not self.stop_event.is_set():
             was_woken = self.wake_event.is_set()
             self.wake_event.clear()
             if was_woken:
                 grpc_fallback_active = False
+                idle_delay = 30
+                force_metadata = False
 
             api_key, poll_min_sec = CREDS.get_youtube_config()
             if not api_key:
@@ -1973,7 +2055,10 @@ class ChatChannelWorker:
 
             try:
                 self.set_status("connecting", "YouTube チャット接続中")
-                meta = yt_api_get_video_info(video_id, api_key, force=True)
+                meta = yt_api_get_video_info(video_id, api_key, force=force_metadata)
+                if self.stop_event.is_set() or self.wake_event.is_set():
+                    continue
+                force_metadata = False
                 meta_ev = {
                     "key": self.key,
                     "type": "meta",
@@ -1985,12 +2070,17 @@ class ChatChannelWorker:
                     self.last_meta = meta_ev
                 self.broadcast(meta_ev)
                 live_chat_id = meta.get("activeLiveChatId") or ""
-                if not live_chat_id:
-                    self.set_status("error", "ライブチャット無効または配信終了")
-                    self.wake_event.wait(30.0)
+                if meta.get("ended"):
+                    self.set_status("error", "配信終了")
+                    self.wake_event.wait()
                     continue
-
-                backoff = 4.0
+                if not live_chat_id:
+                    self.set_status("connecting", f"チャット待機中（{idle_delay}秒後に再確認）")
+                    self.wake_event.wait(idle_delay)
+                    idle_delay = min(idle_delay * 2, 300)
+                    force_metadata = True
+                    continue
+                idle_delay = 30
 
                 # 1. Preferred realtime mode: official gRPC liveChatMessages.streamList
                 if poll_min_sec == 0 and not grpc_fallback_active:
@@ -1998,12 +2088,10 @@ class ChatChannelWorker:
                     if outcome == "stop":
                         continue
                     if outcome == "quota":
-                        self.set_status("error", "YouTube API の日次クォータ上限に達しました")
-                        self.wake_event.wait(120.0)
-                        continue
+                        raise YouTubeDailyLimit("YouTube API の日次上限に達しました")
                     if outcome == "ended":
                         self.set_status("error", "ライブチャット終了")
-                        self.wake_event.wait(30.0)
+                        self.wake_event.wait()
                         continue
                     if outcome == "fallback":
                         grpc_fallback_active = True
@@ -2048,16 +2136,23 @@ class ChatChannelWorker:
                         err_info = resp.get("error") or {}
                         err_msg = err_info.get("message") or f"HTTP {status}"
                         reasons = [e.get("reason", "") for e in (err_info.get("errors") or [])]
-                        if "quotaExceeded" in reasons or status == 403 and "quota" in err_msg.lower():
-                            self.set_status("error", "YouTube API の日次クォータ上限に達しました")
-                            self.wake_event.wait(120.0)
-                            break
-                        if "liveChatEnded" in reasons or "liveChatDisabled" in reasons or status == 404:
+                        _check_daily_limit(resp)
+                        if "liveChatEnded" in reasons:
                             self.set_status("error", "ライブチャット終了")
-                            self.wake_event.wait(30.0)
+                            self.wake_event.wait()
+                            break
+                        if "liveChatDisabled" in reasons or status == 404:
+                            self.set_status("error", "チャットを利用できません（5分後に再確認）")
+                            force_metadata = True
+                            self.wake_event.wait(300)
                             break
                         raise RuntimeError(err_msg)
 
+                    if resp.get("offlineAt"):
+                        self.set_status("error", "ライブチャット終了")
+                        self.wake_event.wait()
+                        break
+                    backoff = 4.0
                     items = resp.get("items") or []
                     next_token = resp.get("nextPageToken") or ""
                     api_interval_ms = int(resp.get("pollingIntervalMillis") or 5000)
@@ -2107,11 +2202,17 @@ class ChatChannelWorker:
                     if self.wake_event.wait(wait_ms / 1000.0):
                         break
 
+            except YouTubeDailyLimit:
+                self.set_status("error", "YouTube API の日次上限に到達。太平洋時間の翌日0時に再開します")
+                now = datetime.datetime.now(PACIFIC)
+                tomorrow = now.date() + datetime.timedelta(days=1)
+                reset = datetime.datetime.combine(tomorrow, datetime.time(), PACIFIC)
+                self.wake_event.wait(max(1, reset.timestamp() - now.timestamp() + 5))
             except Exception as e:
                 if not self.stop_event.is_set() and not self.wake_event.is_set():
                     self.set_status("reconnecting", f"再接続中 ({str(e)[:60]})")
                     self.wake_event.wait(backoff)
-                    backoff = min(backoff * 1.5, 20.0)
+                    backoff = min(backoff * 2, 300.0)
 
     def _run_youtube_grpc_stream_loop(
         self,
@@ -2151,18 +2252,20 @@ class ChatChannelWorker:
             metadata = (("x-goog-api-key", cur_key),)
 
             stream_start = time.monotonic()
-            frame_count = 0
             call = None
             try:
-                call = stub.StreamList(request, metadata=metadata, timeout=35.0)
+                # Reuse a healthy stream instead of reconnecting every 35 seconds.
+                call = stub.StreamList(request, metadata=metadata, timeout=1800.0)
                 with self.lock:
                     self._active_grpc_call = call
+                if self.stop_event.is_set() or self.wake_event.is_set():
+                    call.cancel()
+                    return "stop"
                 CREDS.add_youtube_quota(5)
 
                 for resp in call:
                     if self.stop_event.is_set() or self.wake_event.is_set():
                         return "stop"
-                    frame_count += 1
                     got_any_frame = True
                     consec_transport_errs = 0
 
@@ -2212,21 +2315,21 @@ class ChatChannelWorker:
                 details = str(rpc_err.details() or "")
                 low_details = details.lower()
 
-                if code == grpc_mod.StatusCode.CANCELLED:
-                    return "stop"
-                if code == grpc_mod.StatusCode.RESOURCE_EXHAUSTED or "quota" in low_details:
+                if "quotaexceeded" in low_details or ("daily" in low_details and "quota" in low_details):
                     return "quota"
-                if code in (grpc_mod.StatusCode.NOT_FOUND, grpc_mod.StatusCode.FAILED_PRECONDITION) and (
-                    "ended" in low_details
-                    or "disabled" in low_details
-                    or "offline" in low_details
-                    or "not found" in low_details
-                    or "livechat" in low_details
-                ):
-                    return "ended"
+                if code == grpc_mod.StatusCode.RESOURCE_EXHAUSTED or "quota" in low_details:
+                    self.set_status("reconnecting", "YouTube API の制限により5分後に再試行します")
+                    self.wake_event.wait(300)
+                    return "stop"
+                if code in (grpc_mod.StatusCode.NOT_FOUND, grpc_mod.StatusCode.FAILED_PRECONDITION):
+                    if "ended" in low_details or "offline" in low_details:
+                        return "ended"
+                    self.set_status("reconnecting", "チャットを利用できません（5分後に再確認）")
+                    self.wake_event.wait(300)
+                    return "stop"
                 if code in (grpc_mod.StatusCode.PERMISSION_DENIED, grpc_mod.StatusCode.UNAUTHENTICATED) and "key" in low_details:
-                    self.set_status("error", f"YouTube API エラー: {details[:60]}")
-                    self.wake_event.wait(30.0)
+                    self.set_status("error", "YouTube API キーを確認してください（5分後に再試行）")
+                    self.wake_event.wait(300.0)
                     return "stop"
 
                 consec_transport_errs += 1
@@ -2253,7 +2356,7 @@ class ChatChannelWorker:
             dur = time.monotonic() - stream_start
             if dur < 4.0:
                 consec_fast_closes += 1
-                if consec_fast_closes >= 4 and frame_count == 0:
+                if consec_fast_closes >= 4:
                     return "fallback"
                 pad = max(0.5, 4.0 - dur)
                 if self.wake_event.wait(pad):
@@ -2464,13 +2567,19 @@ class ChatHub:
                 w = ChatChannelWorker(platform, target)
                 self.workers[key] = w
             self.empty_since.pop(key, None)
-        return w, w.subscribe(shared_q)
+            return w, w.subscribe(shared_q)
 
-    def unsubscribe(self, worker: ChatChannelWorker, q: queue.Queue):
-        remaining = worker.unsubscribe(q)
-        if remaining == 0:
-            with self.lock:
+    def unsubscribe(self, worker: ChatChannelWorker, q: queue.Queue, *, explicit=False):
+        with self.lock:
+            remaining = worker.unsubscribe(q)
+            if remaining or self.workers.get(worker.key) is not worker:
+                return
+            if not explicit or worker.platform != "youtube":
                 self.empty_since[worker.key] = time.time()
+                return
+            self.workers.pop(worker.key)
+            self.empty_since.pop(worker.key, None)
+        worker.stop()
 
     def restart_platform(self, platform: str):
         with self.lock:
@@ -2656,7 +2765,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/api/health":
-            self._send_json(200, {"ok": True, "app": APP_ID, "version": APP_VERSION, "port": ACTIVE_PORT})
+            self._send_json(200, {"ok": True, "app": APP_ID, "version": APP_VERSION, "port": ACTIVE_PORT, "pid": os.getpid()})
             return
 
         if path == "/api/lifecycle":
@@ -2728,7 +2837,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {
                     "ok": True,
                     "streams": streams,
-                    "quotaUsed": CREDS.get_public_status()["youtubeQuotaUsed"],
+                    "usage": CREDS.get_usage(),
                 })
             except YouTubeAuthRequiredError as e:
                 self._send_json(200, {"ok": False, "authRequired": True, "error": str(e), "streams": []})
@@ -2746,7 +2855,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     "isLive": bool(res.get("isLive")),
                     "stream": res.get("stream"),
                     "message": res.get("message") or "",
-                    "quotaUsed": CREDS.get_public_status()["youtubeQuotaUsed"],
+                    "usage": CREDS.get_usage(),
                 })
             except YouTubeAuthRequiredError as e:
                 self._send_json(200, {"ok": False, "authRequired": True, "error": str(e)})
@@ -2800,14 +2909,16 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 api_key = body.get("apiKey") if "apiKey" in body else None
                 poll_sec = body.get("pollMinSec") if "pollMinSec" in body else None
                 validate = bool(body.get("validate", True))
-                if api_key is not None and api_key.strip() and validate:
+                current_key, _ = CREDS.get_youtube_config()
+                if api_key is not None and api_key.strip() and api_key.strip() != current_key and validate:
                     ok, err = yt_api_validate_key(api_key.strip())
                     if not ok:
                         self._send_json(400, {"ok": False, "error": f"APIキー検証失敗: {err}"})
                         return
-                CREDS.set_youtube_config(api_key, poll_sec)
-                yt_clear_search_cache()
-                HUB.restart_platform("youtube")
+                if CREDS.set_youtube_config(api_key, poll_sec):
+                    if api_key is not None and api_key.strip() != current_key:
+                        yt_clear_search_cache()
+                    HUB.restart_platform("youtube")
                 self._send_json(200, {"ok": True, "status": CREDS.get_public_status()})
             except Exception as e:
                 self._send_json(400, {"ok": False, "error": str(e)})
@@ -2822,7 +2933,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {
                     "ok": True,
                     "channel": ch,
-                    "quotaUsed": CREDS.get_public_status()["youtubeQuotaUsed"],
+                    "usage": CREDS.get_usage(),
                 })
             except YouTubeAuthRequiredError as e:
                 self._send_json(200, {"ok": False, "authRequired": True, "error": str(e)})
@@ -2860,9 +2971,13 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/integrations/twitch/logout":
             TWITCH_AUTH_FLOW.cancel()
-            twitch_revoke_current_token()
+            try:
+                revoked = twitch_revoke_current_token()
+            except CredentialError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
             HUB.restart_platform("twitch")
-            self._send_json(200, {"ok": True, "status": CREDS.get_public_status()})
+            self._send_json(200, {"ok": True, "revoked": revoked, "status": CREDS.get_public_status()})
             return
 
         self.send_error(404, "Not Found")
@@ -2943,7 +3058,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                             with subs_lock:
                                 w = subs.pop(ck, None)
                             if w:
-                                HUB.unsubscribe(w, out_q)
+                                HUB.unsubscribe(w, out_q, explicit=True)
             except Exception:
                 pass
             finally:

@@ -11,7 +11,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.request
@@ -38,59 +37,42 @@ _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def get_app_data_dir() -> str:
-    """Return a writable persistent user data directory (with safe fallback if portable dir is read-only)."""
+    """Keep normal and portable credentials in separate, stable locations."""
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
     else:
         exe_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-    candidates = []
     if os.path.exists(os.path.join(exe_dir, "portable.txt")):
-        candidates.append(os.path.join(exe_dir, "data"))
-    local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    candidates.append(os.path.join(local_app, "MultiStreamViewer"))
-    candidates.append(os.path.join(tempfile.gettempdir(), "MultiStreamViewer"))
-
-    for data_dir in candidates:
-        try:
-            os.makedirs(data_dir, exist_ok=True)
-            probe = os.path.join(data_dir, ".write_test")
-            with open(probe, "w", encoding="utf-8") as f:
-                f.write("1")
-            os.remove(probe)
-            return data_dir
-        except OSError:
-            continue
-    return candidates[-1]
+        data_dir = os.path.join(exe_dir, "data")
+    else:
+        data_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "MultiStreamViewer")
+    os.makedirs(data_dir, exist_ok=True)
+    return data_dir
 
 
-def check_existing_server(port: int) -> bool:
+def check_existing_server(port: int, pid: int) -> bool:
     """Probe loopback server directly (bypassing any system HTTP/VPN proxy)."""
     try:
         with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/api/health", timeout=0.6) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                return bool(data.get("ok") and data.get("app") == srv.APP_ID)
+                return bool(data.get("ok") and data.get("app") == srv.APP_ID and data.get("pid") == pid)
     except Exception:
         pass
     return False
 
 
 def find_running_port(runtime_file: str) -> int | None:
-    checked = set()
     if os.path.isfile(runtime_file):
         try:
             with open(runtime_file, "r", encoding="utf-8") as f:
                 info = json.load(f)
             p = int(info.get("port", 0))
-            if p > 0:
-                checked.add(p)
-                if check_existing_server(p):
-                    return p
+            pid = int(info.get("pid", 0))
+            if p > 0 and pid > 0 and check_existing_server(p, pid):
+                return p
         except Exception:
             pass
-    if PREFERRED_PORT not in checked and check_existing_server(PREFERRED_PORT):
-        return PREFERRED_PORT
     return None
 
 
@@ -411,7 +393,6 @@ def main():
     no_autoshutdown = "--no-autoshutdown" in sys.argv or os.environ.get("NO_AUTOSHUTDOWN") == "1"
 
     data_dir = get_app_data_dir()
-    srv.set_data_dir(data_dir)
     profile_dir = os.path.join(data_dir, "browser-profile")
     runtime_file = os.path.join(data_dir, "runtime.json")
 
@@ -422,6 +403,7 @@ def main():
             launch_browser_window(existing_port, profile_dir)
         return
 
+    srv.set_data_dir(data_dir)
     # 2. Start local HTTP + SSE server
     port, servers = srv.start_servers(PREFERRED_PORT)
 
@@ -437,8 +419,12 @@ def main():
 
     # 3. Wait until all viewer windows close (or Ctrl+C in dev mode)
     try:
+        next_retry = time.monotonic() + 15
         while True:
             time.sleep(1.0)
+            if time.monotonic() >= next_retry:
+                srv.CREDS.retry_pending()
+                next_retry = time.monotonic() + 15
             if not no_autoshutdown and srv.LIFECYCLE.should_shutdown(idle_grace=8.0, startup_grace=45.0):
                 break
     except KeyboardInterrupt:
@@ -446,6 +432,7 @@ def main():
     finally:
         srv.LIFECYCLE.shutdown_event.set()
         srv.HUB.stop_all()
+        srv.CREDS.retry_pending()
         for s in servers:
             try:
                 s.shutdown()

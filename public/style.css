@@ -927,14 +927,15 @@ body.single-mode #cancelSwapBtn {
 }
 
 body.card-bar-always .card-bar-sensor,
-.stream-card.bar-open .card-bar-sensor,
 .stream-card.bar-pinned .card-bar-sensor,
-.stream-card.bar-cooldown .card-bar-sensor,
 .stream-card.swap-target .card-bar-sensor {
   pointer-events: none;
 }
 
+/* Keep the sensor active below the open bar, with its controls above it. */
 .card-bar {
+  position: relative;
+  z-index: 21;
   height: 0;
   min-height: 0;
   background: #10131c;
@@ -950,12 +951,19 @@ body.card-bar-always .card-bar-sensor,
   opacity: 0;
   pointer-events: none;
   transition: height 0.14s ease, min-height 0.14s ease, opacity 0.12s ease, border-bottom-width 0.12s ease;
+  transition-delay: 160ms;
+}
+
+.stream-card:hover > .card-bar {
+  transition-delay: 220ms;
 }
 
 body.card-bar-always .card-bar,
-.stream-card.bar-open .card-bar,
+.card-bar-sensor:hover + .card-bar,
+.stream-card > .card-bar:hover,
 .stream-card.bar-pinned .card-bar,
 .stream-card.swap-target .card-bar {
+  transition-delay: 0s;
   height: 28px;
   min-height: 28px;
   border-bottom-width: 1px;
@@ -1107,6 +1115,12 @@ body.card-bar-always .card-bar,
   border: none;
   display: block;
   pointer-events: auto;
+}
+
+/* Let the card see the first move out of the hover zone before a
+   cross-origin player takes over. Normal iframe input resumes outside it. */
+body:not(.card-bar-always) .stage:has(.card-bar-sensor:hover, .card-bar:hover) .video-wrap iframe {
+  pointer-events: none;
 }
 
 /* Danmaku Canvas (pointer-events: none; edge fade is drawn in Canvas 2D so CSS mask never interferes with iframe hit-testing) */

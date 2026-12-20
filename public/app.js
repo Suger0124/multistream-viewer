@@ -379,11 +379,30 @@
     return out;
   }
 
-  function updateQuotaLabel(used) {
-    if (typeof used === "number" && Number.isFinite(used)) {
-      ytQuotaText.textContent = `本日推定: ${used.toLocaleString()} / 10,000 units`;
-    }
+  function updateQuotaLabel(usage) {
+    if (!usage) return;
+    ytQuotaText.textContent = `本日推定　検索 ${usage.search.toLocaleString()} / 100 回　その他 ${usage.units.toLocaleString()} / 10,000 units`;
   }
+
+  function showCredentialWarning(message) {
+    const warning = document.getElementById("credentialWarning");
+    if (message && warning.textContent !== message) showToast(message, true);
+    warning.textContent = message || "";
+    warning.classList.toggle("hidden", !message);
+  }
+
+  // Only fetch local counters while the settings panel is visible.
+  setInterval(async () => {
+    if (document.hidden || integrationsModal.classList.contains("hidden")) return;
+    try {
+      const response = await fetch("/api/integrations/status");
+      const data = await response.json();
+      if (data.ok) {
+        updateQuotaLabel(data.status.usage);
+        showCredentialWarning(data.status.credentialWarning);
+      }
+    } catch {}
+  }, 10000);
 
   function applyIntegrationStatus(status, twDevice, syncGuideOpen = false) {
     if (!status) return;
@@ -421,7 +440,8 @@
     const rawPoll = Number(status.youtubePollMinSec);
     const pollSecVal = Number.isFinite(rawPoll) ? rawPoll : 0;
     ytPollSelect.value = pollSecVal <= 7 ? "0" : (pollSecVal >= 13 ? "15" : "10");
-    ytQuotaText.textContent = `本日推定: ${(status.youtubeQuotaUsed || 0).toLocaleString()} / ${(status.youtubeQuotaLimit || 10000).toLocaleString()} units`;
+    updateQuotaLabel(status.usage);
+    showCredentialWarning(status.credentialWarning);
 
     if (twDevice) {
       if (twDevice.status === "pending") {
@@ -558,8 +578,13 @@
       const d = await r.json();
       if (d.ok) {
         applyIntegrationStatus(d.status, { status: "idle" });
-        showIntFeedback("Twitch 連携を解除しました");
+        showIntFeedback(d.revoked ? "Twitch 連携を解除しました" :
+          "この端末から削除しました。Twitch 側の失効は未確認です。Twitch の接続設定をご確認ください。", !d.revoked);
+      } else {
+        showIntFeedback(d.error || "ログアウトに失敗しました", true);
       }
+    } catch {
+      showIntFeedback("ログアウト結果を確認できません。連携状態をご確認ください。", true);
     } finally {
       twLogoutBtn.disabled = false;
     }
@@ -608,7 +633,14 @@
       });
       const d = await r.json();
       if (d.ok) applyIntegrationStatus(d.status, null);
-    } catch {}
+      else {
+        showIntFeedback(d.error || "取得方式を保存できませんでした", true);
+        refreshIntegrationStatus();
+      }
+    } catch {
+      showIntFeedback("取得方式の保存結果を確認できませんでした", true);
+      refreshIntegrationStatus();
+    }
   };
 
   ytClearBtn.onclick = async () => {
@@ -623,7 +655,11 @@
       if (d.ok) {
         applyIntegrationStatus(d.status, null);
         showIntFeedback("YouTube API キーを削除しました");
+      } else {
+        showIntFeedback(d.error || "API キーを削除できませんでした", true);
       }
+    } catch {
+      showIntFeedback("削除結果を確認できません。連携状態をご確認ください。", true);
     } finally {
       ytClearBtn.disabled = false;
     }
@@ -656,11 +692,6 @@
     const isCardBarAlways = options.cardBarMode === "always";
     document.body.classList.toggle("card-bar-always", isCardBarAlways);
     if (optCardBarMode) optCardBarMode.value = isCardBarAlways ? "always" : "hover";
-    if (isCardBarAlways) {
-      streams.forEach((s) => {
-        s.el.classList.remove("bar-open", "bar-cooldown");
-      });
-    }
 
     profMultiBtn.classList.toggle("active", editingProfile === "multi");
     profSingleBtn.classList.toggle("active", editingProfile === "single");
@@ -1021,6 +1052,14 @@
     attachYouTubePlayer(streamObj);
   }
 
+  function syncCommentVisibility(streamObj) {
+    const enabled = options.danmakuAll && streamObj.danmakuOn;
+    streamObj.danmaku.setEnabled(enabled);
+    if (streamObj.platform === "youtube" && enabled !== Boolean(streamObj.unsubChat)) {
+      connectStreamChat(streamObj);
+    }
+  }
+
   function connectStreamChat(streamObj) {
     if (streamObj.unsubChat) {
       try { streamObj.unsubChat(); } catch {}
@@ -1029,6 +1068,11 @@
     streamObj.chatStatus = "connecting";
     streamObj.danmaku.clear();
     streamObj.dotEl.className = "chat-dot";
+    if (streamObj.platform === "youtube" && !(options.danmakuAll && streamObj.danmakuOn)) {
+      streamObj.chatStatus = "paused";
+      streamObj.dotEl.title = "コメント取得停止中";
+      return;
+    }
     streamObj.dotEl.title = "接続中";
 
     streamObj.unsubChat = chatHub.subscribe(streamObj.platform, streamObj.target, (data) => {
@@ -1270,86 +1314,6 @@
     card.append(barSensor, bar, videoWrap);
     stage.appendChild(card);
 
-    let barCloseTimer = null;
-    let barWatchInterval = null;
-    let barCooldownTimer = null;
-    let barOpenedAt = 0;
-    let barWasEntered = false;
-
-    function clearCardBarTimers() {
-      clearTimeout(barCloseTimer);
-      clearInterval(barWatchInterval);
-      clearTimeout(barCooldownTimer);
-      barCloseTimer = null;
-      barWatchInterval = null;
-      barCooldownTimer = null;
-    }
-
-    function closeCardBar(withCooldown = true) {
-      clearTimeout(barCloseTimer);
-      clearInterval(barWatchInterval);
-      barCloseTimer = null;
-      barWatchInterval = null;
-      barWasEntered = false;
-      card.classList.remove("bar-open");
-      if (withCooldown && options.cardBarMode !== "always") {
-        clearTimeout(barCooldownTimer);
-        card.classList.add("bar-cooldown");
-        barCooldownTimer = setTimeout(() => {
-          card.classList.remove("bar-cooldown");
-          barCooldownTimer = null;
-        }, 700);
-      }
-    }
-
-    function openCardBar() {
-      if (options.cardBarMode === "always") return;
-      clearCardBarTimers();
-      card.classList.remove("bar-cooldown");
-      card.classList.add("bar-open");
-      barOpenedAt = Date.now();
-      barWasEntered = bar.matches(":hover");
-      barWatchInterval = setInterval(() => {
-        if (options.cardBarMode === "always" || !card.classList.contains("bar-open")) {
-          clearInterval(barWatchInterval);
-          barWatchInterval = null;
-          return;
-        }
-        const hoveringBar = bar.matches(":hover");
-        if (hoveringBar) {
-          barWasEntered = true;
-          return;
-        }
-        if (!barWasEntered && Date.now() - barOpenedAt < 950) return;
-        if (!card.classList.contains("bar-pinned")) {
-          closeCardBar(true);
-        }
-      }, 220);
-    }
-
-    function scheduleCardBarClose(delay = 220, withCooldown = true) {
-      if (options.cardBarMode === "always" || card.classList.contains("bar-pinned")) return;
-      clearTimeout(barCloseTimer);
-      barCloseTimer = setTimeout(() => {
-        barCloseTimer = null;
-        if (!bar.matches(":hover") && !card.classList.contains("bar-pinned")) {
-          closeCardBar(withCooldown);
-        }
-      }, delay);
-    }
-
-    barSensor.addEventListener("mouseenter", openCardBar);
-    bar.addEventListener("mouseenter", () => {
-      barWasEntered = true;
-      clearTimeout(barCloseTimer);
-    });
-    bar.addEventListener("mouseleave", () => scheduleCardBarClose(220, true));
-    card.addEventListener("mouseleave", () => {
-      clearTimeout(barCooldownTimer);
-      card.classList.remove("bar-cooldown");
-      scheduleCardBarClose(160, false);
-    });
-
     const streamObj = {
       id,
       platform: normalizedInfo.platform,
@@ -1379,7 +1343,6 @@
       warnEl: null,
       danmaku: null,
       unsubChat: null,
-      cleanupBarTimers: clearCardBarTimers,
       chatStatus: "connecting",
       muted: !!startMuted,
       danmakuOn: true,
@@ -1413,7 +1376,6 @@
         card.classList.remove("bar-pinned");
         window.removeEventListener("pointerup", unpin);
         window.removeEventListener("pointercancel", unpin);
-        if (!bar.matches(":hover")) scheduleCardBarClose(240, true);
       };
       window.addEventListener("pointerup", unpin);
       window.addEventListener("pointercancel", unpin);
@@ -1476,7 +1438,7 @@
     btnDanmaku.onclick = () => {
       streamObj.danmakuOn = !streamObj.danmakuOn;
       btnDanmaku.classList.toggle("active", streamObj.danmakuOn);
-      danmaku.setEnabled(options.danmakuAll && streamObj.danmakuOn);
+      syncCommentVisibility(streamObj);
     };
 
     btnPopout.onclick = () => {
@@ -1518,9 +1480,6 @@
     if (swapTargetStream === streamObj) clearSwapTarget();
     const idx = streams.indexOf(streamObj);
     if (idx >= 0) streams.splice(idx, 1);
-    if (typeof streamObj.cleanupBarTimers === "function") {
-      streamObj.cleanupBarTimers();
-    }
     streamObj.ytPlayer = null;
     streamObj.ytReady = false;
     if (streamObj.unsubChat) {
@@ -1740,7 +1699,7 @@
         showToast(d.error || "チャンネルの登録に失敗しました", true);
         return null;
       }
-      updateQuotaLabel(d.quotaUsed);
+      updateQuotaLabel(d.usage);
       const ch = d.channel;
       const idx = ytChannelBookmarks.findIndex((c) => c.channelId === ch.channelId);
       const entry = {
@@ -1804,7 +1763,7 @@
         openIntegrationsModal();
         return;
       }
-      updateQuotaLabel(d.quotaUsed);
+      updateQuotaLabel(d.usage);
       if (!d.ok) {
         delete ytChannelLastCheck[cid];
         showToast(d.error || "配信確認に失敗しました", true);
@@ -1924,8 +1883,7 @@
       const r = await fetch(`/api/twitch/status?${qs.toString()}`);
       const d = await r.json();
       if (d.authRequired) {
-        twitchLoggedIn = false;
-        syncTwitchAuthPanels();
+        refreshIntegrationStatus();
         return;
       }
       if (d.ok && d.live) {
@@ -2142,10 +2100,8 @@
       const r = await fetch(`/api/twitch/live?${qs.toString()}`);
       const d = await r.json();
       if (d.authRequired) {
-        twitchLoggedIn = false;
-        syncTwitchAuthPanels();
-        twLiveStatusText.textContent = "";
-        twLiveListEl.innerHTML = "";
+        refreshIntegrationStatus();
+        twLiveStatusText.textContent = d.error || "Twitch の認証を確認してください";
         return;
       }
       if (!d.ok) {
@@ -2218,10 +2174,8 @@
       const r = await fetch(`/api/twitch/search?${qs.toString()}`);
       const d = await r.json();
       if (d.authRequired) {
-        twitchLoggedIn = false;
-        syncTwitchAuthPanels();
-        twSearchStatusText.textContent = "";
-        twSearchListEl.innerHTML = "";
+        refreshIntegrationStatus();
+        twSearchStatusText.textContent = d.error || "Twitch の認証を確認してください";
         return;
       }
       if (!d.ok) {
@@ -2358,6 +2312,7 @@
   }
 
   async function runYoutubeSearch(force = false) {
+    if (ytSearchSubmitBtn.disabled) return;
     if (!youtubeConfigured) {
       syncTwitchAuthPanels();
       return;
@@ -2383,7 +2338,7 @@
         ytSearchListEl.innerHTML = "";
         return;
       }
-      updateQuotaLabel(d.quotaUsed);
+      updateQuotaLabel(d.usage);
       if (!d.ok) {
         ytSearchStatusText.textContent = d.error || "検索に失敗しました";
         return;
@@ -2406,7 +2361,7 @@
       return;
     }
     if (!ytLastSearchQuery) {
-      ytSearchStatusText.textContent = "配信中を検索（約101 units/回）";
+      ytSearchStatusText.textContent = "配信中を検索（検索1回＋詳細取得1 unit）";
       const emp = document.createElement("div");
       emp.className = "drawer-empty";
       emp.textContent = "配信者名やキーワードを入力して検索してください。";
@@ -2878,7 +2833,7 @@
     options.danmakuAll = !options.danmakuAll;
     saveJson(STORAGE_OPTIONS, options);
     syncOptionsUI();
-    streams.forEach((s) => s.danmaku.setEnabled(options.danmakuAll && s.danmakuOn));
+    streams.forEach(syncCommentVisibility);
   });
 
   settingsBtn.addEventListener("click", () => {
@@ -3038,7 +2993,7 @@
       try {
         options = normalizeOptions(JSON.parse(e.newValue));
         syncOptionsUI();
-        streams.forEach((s) => s.danmaku.setEnabled(options.danmakuAll && s.danmakuOn));
+        streams.forEach(syncCommentVisibility);
       } catch {}
     } else if (e.key === STORAGE_HISTORY && e.newValue) {
       try {

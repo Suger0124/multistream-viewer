@@ -2,12 +2,13 @@
 from PyInstaller.utils.hooks import collect_data_files
 
 grpc_datas = collect_data_files('grpc')
+tz_datas = collect_data_files('tzdata', includes=['zoneinfo/America/Los_Angeles'])
 
 a = Analysis(
     ['src/main.py'],
     pathex=['src'],
     binaries=[],
-    datas=[('public', 'public')] + grpc_datas,
+    datas=[('public', 'public')] + grpc_datas + tz_datas,
     hiddenimports=[
         'server',
         'stream_list_pb2',
