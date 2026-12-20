@@ -1,0 +1,14 @@
+{
+  "name": "MultiStream Viewer",
+  "short_name": "MultiStream",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a0c10",
+  "theme_color": "#12151e",
+  "icons": [
+    { "src": "/icon-48.png?v=2", "sizes": "48x48", "type": "image/png" },
+    { "src": "/favicon.png?v=2", "sizes": "128x128", "type": "image/png" },
+    { "src": "/icon-256.png?v=2", "sizes": "256x256", "type": "image/png" },
+    { "src": "/icon-512.png?v=2", "sizes": "512x512", "type": "image/png" }
+  ]
+}

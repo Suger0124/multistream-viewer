@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# PyInstaller build artifacts (upload dist/MultiStreamViewer.exe to GitHub Releases instead of committing)
+build/
+dist/
+
+# Local runtime & user browser profile data (NEVER commit cookies/sessions)
+data/
+chrome-profile/
+browser-profile/
+portable.txt
+runtime.json
+credentials.json
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

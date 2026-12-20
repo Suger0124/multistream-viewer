@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MultiStream Viewer</title>
+  <link rel="manifest" href="/manifest.json?v=2" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/icon-256.png?v=2" />
+  <link rel="icon" type="image/png" sizes="128x128" href="/favicon.png?v=2" />
+  <link rel="icon" type="image/png" sizes="48x48" href="/icon-48.png?v=2" />
+  <link rel="shortcut icon" href="/favicon.ico?v=2" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header id="topbar" class="topbar">
+    <div class="topbar-left">
+      <button id="collapseBarBtn" class="btn btn-icon" title="バーを隠す">▲</button>
+      <button id="historyBtn" class="btn btn-chip">メニュー/検索</button>
+      <form id="addForm" class="add-form">
+        <input
+          id="urlInput"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="YouTube動画URL / Twitch URL・チャンネル名"
+        />
+        <button type="submit" id="addBtn" class="btn btn-primary">追加</button>
+      </form>
+      <span id="statusToast" class="toast" aria-live="polite"></span>
+    </div>
+
+    <div class="topbar-right">
+      <div class="seg-group" role="group" aria-label="表示モード">
+        <button class="btn btn-chip active" data-layout="grid">通常</button>
+        <button class="btn btn-chip" data-layout="focus">フォーカス</button>
+      </div>
+      <button id="toggleDanmakuAll" class="btn btn-chip active">コメント</button>
+      <button id="settingsBtn" class="btn btn-chip">設定</button>
+      <button id="integrationsBtn" class="btn btn-chip integrations-btn" title="コメント用の公式 API / ログイン設定">
+        <span>API連携</span>
+        <span class="auth-dots" aria-hidden="true">
+          <span id="twAuthDot" class="auth-mini-dot" title="Twitch"></span>
+          <span id="ytAuthDot" class="auth-mini-dot" title="YouTube"></span>
+        </span>
+      </button>
+    </div>
+  </header>
+
+  <div id="expandBarZone" class="expand-bar-zone hidden">
+    <button id="expandBarBtn" class="expand-bar-btn" title="バーを表示">▼</button>
+  </div>
+
+  <section id="settingsDrawer" class="settings-drawer hidden">
+    <div class="settings-section">
+      <div class="settings-head-row">
+        <span class="settings-title">コメント</span>
+        <div class="profile-tabs" role="group" aria-label="プロファイル">
+          <button id="profMultiBtn" class="mini-btn active" data-profile="multi">複数窓</button>
+          <button id="profSingleBtn" class="mini-btn" data-profile="single">全画面・単体</button>
+        </div>
+        <button id="closeSettingsBtn" class="mini-btn" title="閉じる">×</button>
+      </div>
+      <div class="settings-grid">
+        <label class="setting-item">
+          <span>サイズ <strong id="valFontSize">15px</strong></span>
+          <input id="optFontSize" type="range" min="12" max="60" step="1" value="15" />
+        </label>
+        <label class="setting-item">
+          <span>速度 <strong id="valDuration">6.0s</strong></span>
+          <input id="optDuration" type="range" min="3.5" max="14" step="0.5" value="6" />
+        </label>
+        <label class="setting-item">
+          <span>透明度 <strong id="valOpacity">85%</strong></span>
+          <input id="optOpacity" type="range" min="25" max="100" step="5" value="85" />
+        </label>
+        <label class="setting-item">
+          <span>範囲</span>
+          <select id="optArea">
+            <option value="0.45">45%</option>
+            <option value="0.65" selected>65%</option>
+            <option value="0.8">80%</option>
+            <option value="0.95">100%</option>
+          </select>
+        </label>
+        <label class="setting-check">
+          <input id="optAutoScale" type="checkbox" checked />
+          <span>自動スケール</span>
+        </label>
+        <label class="setting-check">
+          <input id="optShowAuthor" type="checkbox" />
+          <span>名前</span>
+        </label>
+        <label class="setting-check">
+          <input id="optShowEmotes" type="checkbox" checked />
+          <span>絵文字</span>
+        </label>
+        <button id="testDanmakuBtn" class="btn btn-chip">テスト</button>
+      </div>
+    </div>
+
+    <div class="settings-section">
+      <div class="settings-title">表示</div>
+      <div class="settings-grid">
+        <label class="setting-item">
+          <span>カード上部バー</span>
+          <select id="optCardBarMode">
+            <option value="hover">ホバー表示</option>
+            <option value="always">常に表示</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <div class="settings-section presets-section">
+      <div class="settings-title">プリセット</div>
+      <div class="preset-bar">
+        <input id="presetNameInput" type="text" placeholder="プリセット名" />
+        <button id="savePresetBtn" class="btn btn-primary">保存</button>
+      </div>
+      <div id="presetList" class="preset-list"></div>
+    </div>
+  </section>
+
+  <div class="workspace">
+    <!-- Left-side Menu / Search Drawer (History/Bookmarks + Official Twitch Helix Live & Search) -->
+    <aside id="historyDrawer" class="browse-drawer hidden">
+      <div class="drawer-head">
+        <div class="drawer-tabs">
+          <button id="tabMenuHistory" class="drawer-tab active" data-menu-tab="history">ブックマーク</button>
+          <button id="tabMenuTwLive" class="drawer-tab" data-menu-tab="tw-live"><span class="badge twitch">TW</span>ライブ</button>
+          <button id="tabMenuTwSearch" class="drawer-tab" data-menu-tab="tw-search"><span class="badge twitch">TW</span>検索</button>
+          <button id="tabMenuYtSearch" class="drawer-tab" data-menu-tab="yt-search"><span class="badge youtube">YT</span>検索</button>
+        </div>
+        <button id="closeHistoryBtn" class="mini-btn" title="閉じる">×</button>
+      </div>
+
+      <div id="swapBanner" class="swap-banner hidden">
+        <div class="swap-banner-row">
+          <span id="swapBannerText" class="swap-label"></span>
+          <button id="cancelSwapBtn" class="mini-btn">解除</button>
+        </div>
+        <form id="swapUrlForm" class="drawer-form">
+          <input id="swapUrlInput" type="text" autocomplete="off" spellcheck="false" placeholder="変更先の動画URL / Twitch名" />
+          <button type="submit" class="btn btn-primary">切替</button>
+        </form>
+      </div>
+
+      <!-- Tab 1: History & Bookmarks -->
+      <div id="panelMenuHistory" class="drawer-panel">
+        <div class="sub-tabs" role="tablist">
+          <button id="tabHistAll" class="mini-btn active" data-hist-tab="all">すべて</button>
+          <button id="tabHistTwitch" class="mini-btn" data-hist-tab="twitch" title="Twitch ブックマーク"><span class="badge twitch">TW</span>BM</button>
+          <button id="tabHistYtCh" class="mini-btn" data-hist-tab="yt-ch" title="YouTube チャンネルブックマーク"><span class="badge youtube">YT</span>CH</button>
+          <button id="tabHistYoutube" class="mini-btn" data-hist-tab="youtube" title="YouTube 視聴履歴"><span class="badge youtube">YT</span>履歴</button>
+        </div>
+
+        <form id="ytChannelAddForm" class="drawer-form hidden">
+          <input
+            id="ytChannelInput"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="チャンネルURL / @ハンドルを登録..."
+          />
+          <button type="submit" id="ytChannelAddBtn" class="btn btn-primary">登録</button>
+        </form>
+
+        <input
+          id="historyFilterInput"
+          class="compact-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="ブックマーク / 履歴を絞り込み..."
+        />
+
+        <div class="drawer-subbar">
+          <span id="historyStatusText" class="drawer-hint">全0件</span>
+          <div class="drawer-controls">
+            <select id="historySortSelect" class="fav-sort-select" title="並び替え">
+              <option value="viewers" selected>同接順</option>
+              <option value="recent">最近順</option>
+              <option value="name">名前順</option>
+            </select>
+            <button id="historySortDirBtn" class="mini-btn" title="降順 / 昇順">↓</button>
+            <button id="refreshBookmarksBtn" class="mini-btn" title="Twitch ライブ状況・同接を更新">↻</button>
+          </div>
+        </div>
+
+        <div id="histAuthHint" class="drawer-auth-inline hidden">
+          <span>Twitchログインでライブ・同接を表示</span>
+          <button type="button" id="histLoginBtn" class="inline-link-btn">ログイン</button>
+        </div>
+
+        <div id="ytChAuthHint" class="drawer-auth-inline yt-hint hidden">
+          <span>YouTube APIキー設定で登録・配信確認が可能</span>
+          <button type="button" id="ytChLoginBtn" class="inline-link-btn">設定</button>
+        </div>
+
+        <div id="historyList" class="media-list"></div>
+      </div>
+
+      <!-- Tab 2: Official Twitch Live List -->
+      <div id="panelMenuTwLive" class="drawer-panel hidden">
+        <div class="drawer-form">
+          <select id="twLiveLangSelect" class="fav-sort-select" title="言語">
+            <option value="ja" selected>日本語</option>
+            <option value="all">すべて</option>
+          </select>
+          <input
+            id="twLiveFilterInput"
+            class="compact-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="一覧を絞り込み..."
+          />
+          <button type="button" id="twLiveRefreshBtn" class="mini-btn" title="更新">↻</button>
+        </div>
+
+        <div class="drawer-subbar">
+          <span id="twLiveStatusText" class="drawer-hint"></span>
+        </div>
+
+        <div id="twLiveAuthBox" class="drawer-auth-box hidden">
+          <p>Twitch にログインすると、ライブ一覧と同接数が表示されます。</p>
+          <button type="button" id="twLiveLoginBtn" class="btn btn-twitch">Twitch でログイン</button>
+        </div>
+
+        <div id="twLiveList" class="media-list"></div>
+      </div>
+
+      <!-- Tab 3: Official Twitch Search -->
+      <div id="panelMenuTwSearch" class="drawer-panel hidden">
+        <form id="twSearchForm" class="drawer-form">
+          <input
+            id="twSearchInput"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="配信者名・ゲーム名で検索..."
+          />
+          <button type="submit" id="twSearchSubmitBtn" class="btn btn-primary">検索</button>
+          <button type="button" id="twSearchRefreshBtn" class="mini-btn" title="再検索">↻</button>
+        </form>
+
+        <div class="drawer-subbar">
+          <label class="drawer-check">
+            <input id="twSearchLiveOnly" type="checkbox" checked />
+            <span>配信中のみ</span>
+          </label>
+          <span id="twSearchStatusText" class="drawer-hint"></span>
+        </div>
+
+        <div id="twSearchAuthBox" class="drawer-auth-box hidden">
+          <p>Twitch にログインすると、配信検索と同接数が利用できます。</p>
+          <button type="button" id="twSearchLoginBtn" class="btn btn-twitch">Twitch でログイン</button>
+        </div>
+
+        <div id="twSearchList" class="media-list"></div>
+      </div>
+
+      <!-- Tab 4: Official YouTube Live Search -->
+      <div id="panelMenuYtSearch" class="drawer-panel hidden">
+        <form id="ytSearchForm" class="drawer-form">
+          <input
+            id="ytSearchInput"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="配信者名・キーワードで検索..."
+          />
+          <button type="submit" id="ytSearchSubmitBtn" class="btn btn-primary">検索</button>
+          <button type="button" id="ytSearchRefreshBtn" class="mini-btn" title="再検索">↻</button>
+        </form>
+
+        <div class="drawer-subbar">
+          <span id="ytSearchStatusText" class="drawer-hint">配信中を検索（約101 units/回）</span>
+        </div>
+
+        <div id="ytSearchAuthBox" class="drawer-auth-box hidden">
+          <p>YouTube API キーを設定すると、ライブ配信の検索と同接数が利用できます。</p>
+          <button type="button" id="ytSearchLoginBtn" class="btn btn-primary">APIキーを設定</button>
+        </div>
+
+        <div id="ytSearchList" class="media-list"></div>
+      </div>
+    </aside>
+
+    <main id="stage" class="stage layout-grid">
+      <div id="emptyState" class="empty-state">
+        <h2>MultiStream</h2>
+        <p>上の入力欄に <strong>YouTube の動画URL</strong> または <strong>Twitch の URL / チャンネル名</strong> を入力して追加してください。</p>
+        <p class="empty-sub">コメントを表示するには、右上の <button type="button" id="emptyOpenIntegrations" class="inline-link-btn">API連携</button> から Twitch ログイン・YouTube APIキーを設定してください。</p>
+      </div>
+    </main>
+  </div>
+
+  <!-- Official API / OAuth Integrations Modal -->
+  <div id="integrationsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="integrationsModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <span id="integrationsModalTitle" class="modal-title">公式 API / コメント連携設定</span>
+        <button type="button" id="closeIntegrationsBtn" class="mini-btn" title="閉じる">×</button>
+      </div>
+
+      <!-- Twitch Official OAuth Device Code Flow (Built-in Public Client-ID) -->
+      <section class="int-card">
+        <div class="int-card-head">
+          <div class="int-title-row">
+            <span class="badge twitch">TW</span>
+            <strong>Twitch コメント連携</strong>
+          </div>
+          <span id="twStatusBadge" class="status-pill">未連携</span>
+        </div>
+        <p class="int-desc">
+          Twitch アカウントでログインすると、コメント表示・配信検索・ライブ一覧・同接取得が利用できます。
+        </p>
+        <div class="int-row">
+          <button type="button" id="twLoginBtn" class="btn btn-twitch">Twitch でログイン</button>
+          <button type="button" id="twLogoutBtn" class="btn btn-danger hidden">ログアウト</button>
+        </div>
+
+        <div id="twDeviceBox" class="device-box hidden">
+          <div class="device-code-row">
+            <span class="device-label">確認コード</span>
+            <code id="twDeviceCode" class="device-code">--------</code>
+            <button type="button" id="twCopyCodeBtn" class="mini-btn">コピー</button>
+          </div>
+          <div class="device-actions">
+            <a id="twVerifyLink" class="btn btn-twitch" href="https://www.twitch.tv/activate" target="_blank" rel="noopener noreferrer">認証ページを開く</a>
+            <button type="button" id="twCancelDeviceBtn" class="btn">キャンセル</button>
+          </div>
+          <div id="twDeviceHint" class="int-note">開いたブラウザ画面で「許可」を押すと自動的に連携が完了します...</div>
+        </div>
+      </section>
+
+      <!-- YouTube Official Data API v3 (BYOK) -->
+      <section class="int-card">
+        <div class="int-card-head">
+          <div class="int-title-row">
+            <span class="badge youtube">YT</span>
+            <strong>YouTube コメント連携</strong>
+          </div>
+          <span id="ytStatusBadge" class="status-pill">未設定</span>
+        </div>
+
+        <details id="ytGuideDetails" class="setup-guide" open>
+          <summary>API キーの取得・登録手順</summary>
+          <ol class="setup-steps">
+            <li><a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">Google Cloud Console</a> に Google アカウントでログイン</li>
+            <li>画面上部の「プロジェクトを選択」→「<strong>新しいプロジェクト</strong>」から適当な名前（例: <code>multistream-viewer</code>）で作成</li>
+            <li><a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener noreferrer">YouTube Data API v3 のページ</a> を開き、青い <strong>「有効にする」</strong> をクリック</li>
+            <li><a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">認証情報ページ</a> の <strong>「＋認証情報を作成」→「API キー」</strong> を押し、以下の設定で作成（即時発行された場合は作成したキー名をクリックして編集）
+              <ul class="setup-substeps">
+                <li><strong>名前</strong>：任意（例: <code>multistream-viewer</code>）</li>
+                <li><strong>アプリケーションの制限</strong>：<strong>「なし」</strong></li>
+                <li><strong>API の制限</strong>：<strong>「キーを制限」</strong> を選び、プルダウンから <strong>「YouTube Data API v3」</strong> を選択して <strong>「作成（または保存）」</strong></li>
+              </ul>
+            </li>
+            <li>発行された API キー（<code>AIza...</code>）をコピーし、下の入力欄に貼り付けて <strong>「保存」</strong> を押せば完了です</li>
+          </ol>
+        </details>
+
+        <div class="int-row">
+          <input id="ytApiKeyInput" class="compact-input" type="password" autocomplete="off" spellcheck="false" placeholder="YouTube Data API v3 キー（AIza...）を貼り付け" />
+          <button type="button" id="ytSaveBtn" class="btn btn-primary">保存</button>
+          <button type="button" id="ytClearBtn" class="btn btn-danger hidden">削除</button>
+        </div>
+        <div class="int-meta-row">
+          <label class="int-poll-label">
+            <span>取得方式</span>
+            <select id="ytPollSelect" class="fav-sort-select">
+              <option value="0" selected>リアルタイム（推奨）</option>
+              <option value="10">10秒</option>
+              <option value="15">15秒（節約）</option>
+            </select>
+          </label>
+          <span id="ytQuotaText" class="int-quota">本日推定: 0 / 10,000 units</span>
+        </div>
+        <p class="int-subnote">
+          長時間視聴で上限に達する場合は、15秒（節約）にしてください。
+        </p>
+      </section>
+
+      <div id="intFeedback" class="int-feedback hidden"></div>
+
+      <footer class="int-footer">
+        <span>API キー・トークンは Windows DPAPI で暗号化してローカルにのみ保存され、公式 API 以外へ送信されません。</span>
+        <div class="int-links">
+          <a href="https://github.com/Suger0124/multistream-viewer/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">プライバシーポリシー</a>
+          <span>・</span>
+          <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener noreferrer">YouTube 利用規約</a>
+          <span>・</span>
+          <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer">Google プライバシーポリシー</a>
+          <span>・</span>
+          <a href="https://www.twitch.tv/p/legal/terms-of-service/" target="_blank" rel="noopener noreferrer">Twitch 利用規約</a>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <script src="/danmaku.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
